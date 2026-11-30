@@ -4,9 +4,33 @@
 // @description     Sets a custom horizontal indent width (in spaces) and vertical guide lines for nested folders
 // @version         1.5.0
 // @author          Ivan Holik
+// @github          https://github.com/vanomuradeli
+// @homepage        https://github.com/vanomuradeli/windhawk-mods
 // @include         *
 // @compilerOptions -lcomctl32 -lgdi32
+// @license         MIT
 // ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Explorer Tree Nested Indent
+
+Customizes the horizontal indentation width of nested folders in the Windows
+File Explorer navigation pane and standard Open/Save file dialogs
+(`NamespaceTreeControl`), with optional vertical guide lines for each
+ancestor level.
+
+![Demo](https://raw.githubusercontent.com/vanomuradeli/windhawk-mods/main/assets/explorer-tree-nested-indent/Demo.gif)
+
+## Settings
+
+- **Indent width (spaces):** Horizontal offset per nesting level measured in
+  space characters of the folder tree font (`4`–`20`, default: `12`).
+- **Show vertical indent lines:** Draws subtle vertical guide lines for
+  nested folder levels, automatically adapting to light and dark themes
+  (default: `true`).
+*/
+// ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
@@ -19,21 +43,25 @@
 */
 // ==/WindhawkModSettings==
 
+#include <windhawk_utils.h>
+
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
-#include <unordered_set>
-#include <unordered_map>
-#include <string>
+
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 // ============================================================================
-// Константы и структуры данных
+// Constants and data structures
 // ============================================================================
 
 constexpr int kMaxTreeDepth = 64;
-constexpr UINT_PTR kTreeSubclassId = 1; // [РЕФАКТОРИНГ] Именованная константа вместо магического числа 1
-constexpr UINT_PTR kParentSubclassId = 2; // [РЕФАКТОРИНГ] Именованная константа вместо магического числа 2
 
 struct TreeIndentMetrics {
     int defaultIndentPx = 0;
@@ -51,13 +79,18 @@ struct PaintCycleCache {
 };
 
 // ============================================================================
-// Глобальное и потоковое состояние + оригиналы хуков
+// Global and thread-local state + original hook pointers
 // ============================================================================
 
-int g_indentSpaces = 12;
-bool g_showLines = true;
+std::atomic<int> g_indentSpaces{12};
+std::atomic<bool> g_showLines{true};
+std::atomic<bool> g_unloading{false};
+
+std::mutex g_treesMutex;
 std::unordered_set<HWND> g_subclassedTrees;
 std::unordered_set<HWND> g_subclassedParents;
+
+std::mutex g_cacheMutex;
 std::unordered_map<UINT64, int> g_cachedSpaceIndent;
 
 thread_local int g_paintingShiftX = 0;
@@ -71,7 +104,7 @@ SendMessageW_t SendMessageW_Original;
 using CreateWindowExW_t = decltype(&CreateWindowExW);
 CreateWindowExW_t CreateWindowExW_Original;
 
-using GdiAlphaBlend_t = BOOL (WINAPI *)(
+using GdiAlphaBlend_t = BOOL(WINAPI*)(
     HDC hdcDest,
     int xoriginDest,
     int yoriginDest,
@@ -86,7 +119,7 @@ using GdiAlphaBlend_t = BOOL (WINAPI *)(
 GdiAlphaBlend_t GdiAlphaBlend_Original;
 
 // ============================================================================
-// Чистые расчётные функции (без побочных эффектов Win32)
+// Pure calculation helpers (no Win32 side effects)
 // ============================================================================
 
 int CalcFallbackDefaultIndentPx(UINT dpi) {
@@ -135,7 +168,7 @@ COLORREF CalcGuideLineColor(COLORREF bkColor) {
 }
 
 // ============================================================================
-// Вспомогательные запросы Win32 / TreeView
+// Win32 / TreeView query helpers
 // ============================================================================
 
 UINT GetWindowDpi(HWND hWnd) {
@@ -200,13 +233,13 @@ int GetItemLevel(HWND hTree, HTREEITEM hItem) {
 
 HTREEITEM HitTestItemAtY(HWND hTree, int y) {
     TVHITTESTINFO probe = {};
-    probe.pt = { 1, y };
+    probe.pt = {1, y};
     return reinterpret_cast<HTREEITEM>(
         SendMessageW_Original(hTree, TVM_HITTEST, 0, reinterpret_cast<LPARAM>(&probe)));
 }
 
 // ============================================================================
-// Метрики дерева и кэш цикла отрисовки WM_PAINT
+// Tree metrics and WM_PAINT cycle cache
 // ============================================================================
 
 int QueryDefaultIndent(HWND hTree, UINT dpi) {
@@ -218,16 +251,20 @@ int QueryDefaultIndent(HWND hTree, UINT dpi) {
 }
 
 int QueryIndentWidthPx(HWND hTree, UINT dpi) {
-    if (g_indentSpaces <= 0) {
+    int indentSpaces = g_indentSpaces.load(std::memory_order_relaxed);
+    if (indentSpaces <= 0) {
         return 0;
     }
 
     HFONT hFont = reinterpret_cast<HFONT>(SendMessageW_Original(hTree, WM_GETFONT, 0, 0));
     UINT64 cacheKey = (static_cast<UINT64>(reinterpret_cast<uintptr_t>(hFont)) << 16) ^ static_cast<UINT64>(dpi);
 
-    auto it = g_cachedSpaceIndent.find(cacheKey);
-    if (it != g_cachedSpaceIndent.end()) {
-        return it->second;
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        auto it = g_cachedSpaceIndent.find(cacheKey);
+        if (it != g_cachedSpaceIndent.end()) {
+            return it->second;
+        }
     }
 
     int widthPx = 0;
@@ -236,9 +273,9 @@ int QueryIndentWidthPx(HWND hTree, UINT dpi) {
         HFONT hUseFont = hFont ? hFont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
         HGDIOBJ hOldFont = SelectObject(hdc, hUseFont);
 
-        std::wstring spaces(static_cast<size_t>(g_indentSpaces), L' ');
+        std::wstring spaces(static_cast<size_t>(indentSpaces), L' ');
         SIZE sz = {};
-        if (GetTextExtentPoint32W(hdc, spaces.c_str(), g_indentSpaces, &sz)) {
+        if (GetTextExtentPoint32W(hdc, spaces.c_str(), indentSpaces, &sz)) {
             widthPx = static_cast<int>(sz.cx);
         }
 
@@ -247,10 +284,13 @@ int QueryIndentWidthPx(HWND hTree, UINT dpi) {
     }
 
     if (widthPx <= 0) {
-        widthPx = CalcFallbackSpaceWidthPx(g_indentSpaces, dpi);
+        widthPx = CalcFallbackSpaceWidthPx(indentSpaces, dpi);
     }
 
-    g_cachedSpaceIndent[cacheKey] = widthPx;
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        g_cachedSpaceIndent[cacheKey] = widthPx;
+    }
     return widthPx;
 }
 
@@ -312,11 +352,11 @@ int GetExtraShiftAtY(HWND hTree, int y) {
 }
 
 // ============================================================================
-// Отрисовка вертикальных направляющих линий
+// Vertical guide line rendering
 // ============================================================================
 
 void DrawIndentLines(HWND hTree, HDC hdc, HTREEITEM hItem, const RECT& rcRow) {
-    if (!g_showLines || !hItem || rcRow.bottom <= rcRow.top) {
+    if (!g_showLines.load(std::memory_order_relaxed) || !hItem || rcRow.bottom <= rcRow.top) {
         return;
     }
 
@@ -337,12 +377,12 @@ void DrawIndentLines(HWND hTree, HDC hdc, HTREEITEM hItem, const RECT& rcRow) {
         HTREEITEM hAncestor = ancestors[level - 1 - k];
 
         RECT rcButton = {};
-        TVGETITEMPARTRECTINFO partInfo = { hAncestor, &rcButton, TVGIPR_BUTTON };
+        TVGETITEMPARTRECTINFO partInfo = {hAncestor, &rcButton, TVGIPR_BUTTON};
         bool hasButtonRect = SendMessageW_Original(
             hTree, TVM_GETITEMPARTRECT, 0, reinterpret_cast<LPARAM>(&partInfo)) != 0;
 
         int lineX = CalcGuideLineX(k, metrics.defaultIndentPx, metrics.customIndentPx, hasButtonRect, rcButton.left);
-        RECT rcLine = { lineX, rcRow.top, lineX + 1, rcRow.bottom };
+        RECT rcLine = {lineX, rcRow.top, lineX + 1, rcRow.bottom};
         FillRect(hdc, &rcLine, hBrush);
     }
 
@@ -360,7 +400,7 @@ void RestorePaintingViewportShift(HDC hdc, RECT* pItemRect = nullptr) {
 }
 
 // ============================================================================
-// Сабклассинг и обработка сообщений дерева и родителя
+// Subclassing and message handling for tree and parent windows
 // ============================================================================
 
 LRESULT HandleNavigationTreeCustomDraw(
@@ -415,17 +455,16 @@ LRESULT CALLBACK ParentSubclassProc(
     UINT uMsg,
     WPARAM wParam,
     LPARAM lParam,
-    UINT_PTR uIdSubclass,
     DWORD_PTR dwRefData) {
-    if (uMsg == WM_NOTIFY) {
+    if (uMsg == WM_NCDESTROY) {
+        std::lock_guard<std::mutex> lock(g_treesMutex);
+        g_subclassedParents.erase(hWnd);
+    } else if (uMsg == WM_NOTIFY) {
         LPNMHDR pnmh = reinterpret_cast<LPNMHDR>(lParam);
         if (pnmh && pnmh->code == NM_CUSTOMDRAW && IsNavigationTreeView(pnmh->hwndFrom)) {
             return HandleNavigationTreeCustomDraw(
                 hWnd, uMsg, wParam, lParam, reinterpret_cast<LPNMTVCUSTOMDRAW>(lParam));
         }
-    } else if (uMsg == WM_NCDESTROY) {
-        g_subclassedParents.erase(hWnd);
-        RemoveWindowSubclass(hWnd, ParentSubclassProc, uIdSubclass);
     }
 
     return DefSubclassProc(hWnd, uMsg, wParam, lParam);
@@ -436,7 +475,6 @@ LRESULT CALLBACK TreeViewSubclassProc(
     UINT uMsg,
     WPARAM wParam,
     LPARAM lParam,
-    UINT_PTR uIdSubclass,
     DWORD_PTR dwRefData) {
     switch (uMsg) {
         case WM_MOUSEMOVE:
@@ -474,12 +512,13 @@ LRESULT CALLBACK TreeViewSubclassProc(
         }
         case WM_DPICHANGED:
         case WM_SETTINGCHANGE: {
+            std::lock_guard<std::mutex> lock(g_cacheMutex);
             g_cachedSpaceIndent.clear();
             break;
         }
         case WM_NCDESTROY: {
+            std::lock_guard<std::mutex> lock(g_treesMutex);
             g_subclassedTrees.erase(hWnd);
-            RemoveWindowSubclass(hWnd, TreeViewSubclassProc, uIdSubclass);
             break;
         }
     }
@@ -488,37 +527,65 @@ LRESULT CALLBACK TreeViewSubclassProc(
 }
 
 void EnsureTreeSubclassed(HWND hWnd) {
-    if (g_subclassedTrees.find(hWnd) == g_subclassedTrees.end()) {
-        if (SetWindowSubclass(hWnd, TreeViewSubclassProc, kTreeSubclassId, 0)) { // [РЕФАКТОРИНГ] kTreeSubclassId
-            g_subclassedTrees.insert(hWnd);
-        }
+    if (g_unloading.load(std::memory_order_acquire)) {
+        return;
     }
+
+    // so re-entrant SendMessageW calls do not recurse infinitely.
+    bool needTreeSubclass = false;
+    {
+        std::lock_guard<std::mutex> lock(g_treesMutex);
+        needTreeSubclass = g_subclassedTrees.insert(hWnd).second;
+    }
+    if (needTreeSubclass &&
+        !WindhawkUtils::SetWindowSubclassFromAnyThread(hWnd, TreeViewSubclassProc, 0)) {
+        std::lock_guard<std::mutex> lock(g_treesMutex);
+        g_subclassedTrees.erase(hWnd);
+    }
+
     HWND hParent = GetParent(hWnd);
-    if (hParent && g_subclassedParents.find(hParent) == g_subclassedParents.end()) {
-        if (SetWindowSubclass(hParent, ParentSubclassProc, kParentSubclassId, 0)) { // [РЕФАКТОРИНГ] kParentSubclassId
-            g_subclassedParents.insert(hParent);
+    if (hParent) {
+        // [CHANGED] Insert hParent into g_subclassedParents BEFORE calling SetWindowSubclassFromAnyThread
+        bool needParentSubclass = false;
+        {
+            std::lock_guard<std::mutex> lock(g_treesMutex);
+            needParentSubclass = g_subclassedParents.insert(hParent).second;
+        }
+        if (needParentSubclass &&
+            !WindhawkUtils::SetWindowSubclassFromAnyThread(hParent, ParentSubclassProc, 0)) {
+            std::lock_guard<std::mutex> lock(g_treesMutex);
+            g_subclassedParents.erase(hParent);
         }
     }
 }
 
 void RemoveAllTreeSubclasses() {
-    for (HWND hWnd : g_subclassedTrees) {
-        if (IsWindow(hWnd)) {
-            RemoveWindowSubclass(hWnd, TreeViewSubclassProc, kTreeSubclassId); // [РЕФАКТОРИНГ] kTreeSubclassId
-        }
-    }
-    g_subclassedTrees.clear();
+    g_unloading.store(true, std::memory_order_release);
 
-    for (HWND hParent : g_subclassedParents) {
-        if (IsWindow(hParent)) {
-            RemoveWindowSubclass(hParent, ParentSubclassProc, kParentSubclassId); // [РЕФАКТОРИНГ] kParentSubclassId
+    std::vector<HWND> trees;
+    std::vector<HWND> parents;
+    {
+        std::lock_guard<std::mutex> lock(g_treesMutex);
+        trees.assign(g_subclassedTrees.begin(), g_subclassedTrees.end());
+        parents.assign(g_subclassedParents.begin(), g_subclassedParents.end());
+        g_subclassedTrees.clear();
+        g_subclassedParents.clear();
+    }
+
+    for (HWND hWnd : trees) {
+        if (IsWindow(hWnd)) {
+            WindhawkUtils::RemoveWindowSubclassFromAnyThread(hWnd, TreeViewSubclassProc);
         }
     }
-    g_subclassedParents.clear();
+    for (HWND hParent : parents) {
+        if (IsWindow(hParent)) {
+            WindhawkUtils::RemoveWindowSubclassFromAnyThread(hParent, ParentSubclassProc);
+        }
+    }
 }
 
 // ============================================================================
-// Перехваты Win32 API и жизненный цикл мода
+// Win32 API hooks and mod lifecycle
 // ============================================================================
 
 LRESULT HandleTreeGetItemRect(HWND hTree, WPARAM wParam, LPARAM lParam) {
@@ -549,7 +616,9 @@ LRESULT HandleTreeHitTest(HWND hTree, WPARAM wParam, LPARAM lParam) {
 }
 
 LRESULT WINAPI SendMessageW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {
-    if (IsNavigationTreeView(hWnd)) {
+    if (!g_unloading.load(std::memory_order_acquire) &&
+        Msg != WM_NULL && Msg < 0xC000 &&
+        IsNavigationTreeView(hWnd)) {
         EnsureTreeSubclassed(hWnd);
 
         if (Msg == TVM_GETITEMRECT && wParam != FALSE && lParam) {
@@ -578,7 +647,7 @@ HWND WINAPI CreateWindowExW_Hook(
         dwExStyle, lpClassName, lpWindowName, dwStyle,
         X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
 
-    if (hWnd && IsNavigationTreeView(hWnd)) {
+    if (hWnd && !g_unloading.load(std::memory_order_acquire) && IsNavigationTreeView(hWnd)) {
         EnsureTreeSubclassed(hWnd);
     }
     return hWnd;
@@ -610,7 +679,6 @@ BOOL WINAPI GdiAlphaBlend_Hook(
 BOOL CALLBACK EnumChildProc(HWND hWnd, LPARAM lParam) {
     if (IsNavigationTreeView(hWnd)) {
         if (lParam != 0) {
-            SendMessageW_Original(hWnd, TVM_SETINDENT, 0, 0);
             EnsureTreeSubclassed(hWnd);
         }
         InvalidateRect(hWnd, nullptr, TRUE);
@@ -628,35 +696,40 @@ BOOL CALLBACK EnumWindowsProc(HWND hWnd, LPARAM lParam) {
 }
 
 void RefreshExistingTrees(bool active) {
-    g_cachedSpaceIndent.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        g_cachedSpaceIndent.clear();
+    }
     EnumWindows(EnumWindowsProc, active ? 1 : 0);
 }
 
 void LoadSettings() {
-    g_indentSpaces = Wh_GetIntSetting(L"indentSpaces");
-    if (g_indentSpaces < 4) {
-        g_indentSpaces = 4;
-    } else if (g_indentSpaces > 20) {
-        g_indentSpaces = 20;
+    int indentSpaces = Wh_GetIntSetting(L"indentSpaces");
+    if (indentSpaces < 4) {
+        indentSpaces = 4;
+    } else if (indentSpaces > 20) {
+        indentSpaces = 20;
     }
-    g_showLines = Wh_GetIntSetting(L"showLines") != 0;
+    g_indentSpaces.store(indentSpaces, std::memory_order_relaxed);
+    g_showLines.store(Wh_GetIntSetting(L"showLines") != 0, std::memory_order_relaxed);
 }
 
 BOOL Wh_ModInit() {
+    g_unloading.store(false, std::memory_order_release);
     LoadSettings();
 
-    if (!Wh_SetFunctionHook((void*)SendMessageW, (void*)SendMessageW_Hook, (void**)&SendMessageW_Original)) {
+    if (!WindhawkUtils::SetFunctionHook(SendMessageW, SendMessageW_Hook, &SendMessageW_Original)) {
         return FALSE;
     }
-    if (!Wh_SetFunctionHook((void*)CreateWindowExW, (void*)CreateWindowExW_Hook, (void**)&CreateWindowExW_Original)) {
+    if (!WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook, &CreateWindowExW_Original)) {
         return FALSE;
     }
 
     HMODULE hGdi32 = GetModuleHandleW(L"gdi32.dll");
     if (hGdi32) {
-        void* pGdiAlphaBlend = reinterpret_cast<void*>(GetProcAddress(hGdi32, "GdiAlphaBlend"));
+        auto pGdiAlphaBlend = reinterpret_cast<GdiAlphaBlend_t>(GetProcAddress(hGdi32, "GdiAlphaBlend"));
         if (pGdiAlphaBlend) {
-            Wh_SetFunctionHook(pGdiAlphaBlend, (void*)GdiAlphaBlend_Hook, (void**)&GdiAlphaBlend_Original);
+            WindhawkUtils::SetFunctionHook(pGdiAlphaBlend, GdiAlphaBlend_Hook, &GdiAlphaBlend_Original);
         }
     }
 
@@ -672,7 +745,7 @@ void Wh_ModSettingsChanged() {
     RefreshExistingTrees(true);
 }
 
-void Wh_ModUninit() {
+void Wh_ModBeforeUninit() {
     RemoveAllTreeSubclasses();
     RefreshExistingTrees(false);
 }
