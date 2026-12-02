@@ -24,6 +24,8 @@ ancestor level.
 
 ## Settings
 
+- **Custom indent width:** Enables overriding the default horizontal indent
+  width per nesting level (default: `true`).
 - **Indent width (spaces):** Horizontal offset per nesting level measured in
   space characters of the folder tree font (`4`–`20`, default: `12`).
 - **Show vertical indent lines:** Draws subtle vertical guide lines for
@@ -34,6 +36,9 @@ ancestor level.
 
 // ==WindhawkModSettings==
 /*
+- customIndent: true
+  $name: Custom indent width
+  $description: Override the default horizontal indent width per nesting level
 - indentSpaces: 12
   $name: Indent width (spaces)
   $description: Horizontal offset per nesting level measured in space characters of the folder tree font (4-20)
@@ -82,6 +87,7 @@ struct PaintCycleCache {
 // Global and thread-local state + original hook pointers
 // ============================================================================
 
+std::atomic<bool> g_customIndent{true};
 std::atomic<int> g_indentSpaces{12};
 std::atomic<bool> g_showLines{true};
 std::atomic<bool> g_unloading{false};
@@ -287,7 +293,9 @@ int QueryIndentWidthPx(HWND hTree, UINT dpi) {
 TreeIndentMetrics QueryTreeIndentMetrics(HWND hTree, UINT dpi) {
     TreeIndentMetrics metrics = {};
     metrics.defaultIndentPx = QueryDefaultIndent(hTree, dpi);
-    metrics.customIndentPx = QueryIndentWidthPx(hTree, dpi);
+    metrics.customIndentPx = g_customIndent.load(std::memory_order_relaxed)
+        ? QueryIndentWidthPx(hTree, dpi)
+        : metrics.defaultIndentPx;
     return metrics;
 }
 
@@ -684,6 +692,7 @@ void RefreshExistingTrees(bool active) {
 }
 
 void LoadSettings() {
+    g_customIndent.store(Wh_GetIntSetting(L"customIndent") != 0, std::memory_order_relaxed);
     int indentSpaces = Wh_GetIntSetting(L"indentSpaces");
     if (indentSpaces < 4) {
         indentSpaces = 4;
