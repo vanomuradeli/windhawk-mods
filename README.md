@@ -11,24 +11,21 @@ Customizes the horizontal indentation width of nested folders in the Windows Fil
 ![Explorer Tree Nested Indent Demo](assets/explorer-tree-nested-indent/Demo.gif)
 
 **Features:**
-- Configurable horizontal offset per nesting level measured in space characters of the current folder tree font (`4`–`20`, default: `12`).
+- Optional horizontal offset per nesting level measured in space characters of the current folder tree font (`4`–`20`, default: `7`), which can be toggled independently of guide lines.
 - Optional vertical guide lines aligned to each visible ancestor level.
-- Automatic guide line color adaptation for light and dark themes.
+- Automatic guide line color adaptation based on the active background color (light, dark, and custom themes).
 - Full DPI scaling support and accurate mouse hit-testing for adjusted item positions.
 
 **Settings:**
-- **Indent width (spaces):** Horizontal offset per nesting level (`4`–`20`, default: `12`).
-- **Show vertical indent lines:** Toggle vertical guide lines (`true` / `false`, default: `true`).
+- **Show vertical indent lines:** Draw vertical guide lines for nested folder levels (`true` / `false`, default: `true`).
+- **Custom indent width:** Override the default horizontal indent width per nesting level (`true` / `false`, default: `true`).
+- **Indent width (spaces):** Horizontal offset per nesting level measured in space characters of the folder tree font (`4`–`20`, default: `7`).
 
 ## Installation
 
-1. **From the Windhawk Catalog (once published):**
-   Open Windhawk, search for the mod name (e.g., **Explorer Tree Nested Indent**), and click **Install**.
-2. **Manual Installation:**
-   1. Open Windhawk and click **Create a new mod** in the bottom-right corner.
-   2. Open the desired `.wh.cpp` file from the [`mods/`](mods) directory and copy its entire contents.
-   3. Replace the default template code in the Windhawk editor with the copied code.
-   4. Click **Compile mod**, then **Exit editing mode**.
+1. Open Windhawk and go to the **Explore** tab.
+2. Find **Explorer Tree Nested Indent** and click **Details**.
+3. Click **Install**.
 
 ## License
 
